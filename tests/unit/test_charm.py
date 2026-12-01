@@ -32,6 +32,7 @@ from tests.unit.helpers import (
     DEFAULT_JVM_STRING,
     POSTGRESQL_1_CATALOG_PATH,
     POSTGRESQL_1_DEVELOPER_CATALOG_PATH,
+    POSTGRESQL_REPLICA_CERT,
     POSTGRESQL_REPLICA_SECRET,
     POSTGRESQL_REPLICA_SECRET_WITH_PARAMS,
     SERVER_PORT,
@@ -941,6 +942,91 @@ def test_prometheus_token_rotation_changes_restart_hash(ctx):
     token_file = workload_path(state_out, ctx, "/usr/lib/trino/etc/credentials/metrics.token")
     assert token_file.read_text() == "test-new-value"
     assert _services(state_out)["trino"]["environment"]["CATALOG_STATE_HASH"] != original_hash
+
+
+def _rotate_secret(ctx, state, secret_id, content):
+    """Run `secret_changed` for a new revision of a catalog secret, then an unchanged reconcile.
+
+    Returns:
+        A tuple of (the state after `secret_changed`, the state after the reconcile).
+    """
+    state = refresh_catalog_execs(carry_forward(state), ctx)
+    secret = next(item for item in state.secrets if item.id == secret_id)
+    rotated = dataclasses.replace(secret, latest_content=content)
+    state = dataclasses.replace(
+        state, secrets={item for item in state.secrets if item.id != secret_id} | {rotated}
+    )
+    changed = ctx.run(ctx.on.secret_changed(rotated), state)
+    settled = ctx.run(ctx.on.config_changed(), refresh_catalog_execs(carry_forward(changed), ctx))
+    return changed, settled
+
+
+def test_sql_replica_password_rotation_changes_only_the_environment(ctx):
+    """A rotated replica password reaches the environment; catalog files stay unchanged."""
+    state_in, ids = build_coordinator_state()
+    configured = ctx.run(ctx.on.config_changed(), state_in)
+    environment = _services(configured)["trino"]["environment"]
+    properties = {
+        path: workload_path(configured, ctx, path).read_text()
+        for path in (POSTGRESQL_1_CATALOG_PATH, POSTGRESQL_1_DEVELOPER_CATALOG_PATH)
+    }
+    rotated_replicas = POSTGRESQL_REPLICA_SECRET.replace("pwd2", "pwd2-rotated")
+
+    changed, settled = _rotate_secret(
+        ctx,
+        configured,
+        ids.postgresql,
+        {"replicas": rotated_replicas, "cert": POSTGRESQL_REPLICA_CERT},
+    )
+
+    changed_environment = _services(changed)["trino"]["environment"]
+    assert changed_environment["CATALOG_PASS_POSTGRESQL_2D1"] == "pwd2-rotated"  # nosec B105
+    assert (
+        changed_environment["CATALOG_PASS_POSTGRESQL_2D1__DEVELOPER"]
+        == environment["CATALOG_PASS_POSTGRESQL_2D1__DEVELOPER"]
+    )
+    assert changed_environment["CATALOG_STATE_HASH"] == environment["CATALOG_STATE_HASH"]
+    for path, content in properties.items():
+        assert workload_path(changed, ctx, path).read_text() == content
+    assert _services(settled) == _services(changed)
+
+
+def test_prometheus_password_rotation_changes_only_the_environment(ctx):
+    """A rotated basic authentication password reaches the environment, not the catalog file."""
+    secret = observer_secret({"user": "metrics-reader", "password": "test-old-value"})  # nosec B105
+    catalog_config = yaml.safe_dump(
+        {
+            "catalogs": {"metrics": {"backend": "prometheus", "secret-id": secret.id}},
+            "backends": {
+                "prometheus": {
+                    "connector": "prometheus",
+                    "url": "https://prometheus.example.com",
+                }
+            },
+        }
+    )
+    state_in, _ = build_coordinator_state(
+        config={"catalog-config": catalog_config}, extra_secrets=(secret,)
+    )
+    configured = ctx.run(ctx.on.config_changed(), state_in)
+    environment = _services(configured)["trino"]["environment"]
+    properties_path = "/usr/lib/trino/etc/catalog/metrics.properties"
+    properties = workload_path(configured, ctx, properties_path).read_text()
+    assert "prometheus.auth.password=${ENV:CATALOG_PASS_METRICS}\n" in properties
+    assert environment["CATALOG_PASS_METRICS"] == "test-old-value"  # nosec B105
+
+    changed, settled = _rotate_secret(
+        ctx,
+        configured,
+        secret.id,
+        {"user": "metrics-reader", "password": "test-new-value"},  # nosec B105
+    )
+
+    changed_environment = _services(changed)["trino"]["environment"]
+    assert changed_environment["CATALOG_PASS_METRICS"] == "test-new-value"  # nosec B105
+    assert changed_environment["CATALOG_STATE_HASH"] == environment["CATALOG_STATE_HASH"]
+    assert workload_path(changed, ctx, properties_path).read_text() == properties
+    assert _services(settled) == _services(changed)
 
 
 @pytest.mark.parametrize(
