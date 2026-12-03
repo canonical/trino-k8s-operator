@@ -41,9 +41,15 @@ from ops.model import (
 from ops.pebble import CheckStatus, ExecError, PathError
 from pydantic import ValidationError
 
-from catalog_manager import BigqueryCatalog, GsheetCatalog, HiveCatalog, PrometheusCatalog
+from catalog_manager import (
+    BigqueryCatalog,
+    GsheetCatalog,
+    HiveCatalog,
+    OpenSearchCatalog,
+    PrometheusCatalog,
+)
 from catalog_planner import DesiredCatalogs, reconcile_catalogs
-from config import CharmConfig, PrometheusConfigError, parse_log_level_overrides
+from config import CatalogConfigError, CharmConfig, parse_log_level_overrides
 from literals import (
     CACERTS_MANIFEST,
     CACERTS_PATH,
@@ -390,7 +396,7 @@ class TrinoK8SCharm(TypedCharmBase[CharmConfig]):
             event.add_status(BlockedStatus(str(err)))
             return
 
-        if error := self._prometheus_config_error():
+        if error := self._catalog_config_error():
             event.add_status(BlockedStatus(error))
             return
 
@@ -768,6 +774,7 @@ class TrinoK8SCharm(TypedCharmBase[CharmConfig]):
             "gsheets": GsheetCatalog,
             "hive": HiveCatalog,
             "prometheus": PrometheusCatalog,
+            "opensearch": OpenSearchCatalog,
         }
         catalog_cls = catalog_map.get(backend["connector"], None)
 
@@ -927,18 +934,18 @@ class TrinoK8SCharm(TypedCharmBase[CharmConfig]):
         dynamic_names = set(self.postgresql_catalog_handler.render_dynamic_catalogs())
         return set(static_names) & dynamic_names
 
-    def _prometheus_config_error(self):
-        """Return the actionable message for an invalid Prometheus catalog.
+    def _catalog_config_error(self):
+        """Return the actionable message for an invalid Prometheus or OpenSearch catalog.
 
         Recomputed from the model on every call because a hook's status cannot
         rely on state carried over from an earlier hook.
 
         Returns:
-            The error message, or None when no Prometheus catalog is invalid.
+            The error message, or None when no such catalog is invalid.
         """
         try:
             self._render_catalogs(self.state.java_truststore_pwd or "")
-        except PrometheusConfigError as e:
+        except CatalogConfigError as e:
             return str(e)
         except Exception:
             # Other failures are logged by `_render_catalogs_safe`.
@@ -1242,7 +1249,8 @@ class TrinoK8SCharm(TypedCharmBase[CharmConfig]):
             container: The Trino container.
             truststore_pwd: The stable truststore password.
             conf_certs: Desired {alias: PEM} certificates for `conf/truststore.jks`.
-                Prometheus CA aliases are also installed in the JVM default store.
+                Prometheus and OpenSearch catalog CA aliases are also installed in the JVM
+                default store.
             opensearch: `_read_opensearch()`; None keeps the deployed `cacerts`.
 
         Returns:
@@ -1265,7 +1273,9 @@ class TrinoK8SCharm(TypedCharmBase[CharmConfig]):
 
         connection, certificate = opensearch or ({}, None)
         cacerts_certs = {
-            alias: cert for alias, cert in conf_certs.items() if alias.startswith("prometheus-ca-")
+            alias: cert
+            for alias, cert in conf_certs.items()
+            if alias.startswith(("prometheus-ca-", "opensearch-catalog-ca-"))
         }
         if connection.get("is_enabled") and certificate:
             cacerts_certs[CERTIFICATE_NAME] = certificate

@@ -156,3 +156,9 @@ PROMETHEUS_BACKEND_SCHEMA = {
     "url": {"type": "string"},
     "config": {"type": "string", "nullable": True},
 }
+
+OPENSEARCH_BACKEND_SCHEMA = {
+    "connector": {"type": "string"},
+    "url": {"type": "string"},
+    "config": {"type": "string", "nullable": True},
+}
