@@ -28,9 +28,11 @@ from ops.testing import CheckInfo, Mount, PeerRelation, Relation, State
 from relations.postgresql_catalog import PostgresqlCatalogRelationHandler
 from tests.unit.helpers import (
     BIGQUERY_CATALOG_PATH,
+    CATALOG_PASSWORD_ENV,
     DEFAULT_JVM_STRING,
     POSTGRESQL_1_CATALOG_PATH,
     POSTGRESQL_1_DEVELOPER_CATALOG_PATH,
+    POSTGRESQL_REPLICA_CERT,
     POSTGRESQL_REPLICA_SECRET,
     POSTGRESQL_REPLICA_SECRET_WITH_PARAMS,
     SERVER_PORT,
@@ -146,6 +148,7 @@ def test_ready(ctx):
                     "QUERY_MAX_TOTAL_MEMORY": None,
                     "MEMORY_HEAP_HEADROOM_PER_NODE": None,
                     "QUERY_MAX_RUN_TIME": None,
+                    **CATALOG_PASSWORD_ENV,
                 },
             }
         },
@@ -522,6 +525,37 @@ def test_trino_worker_relation_created(ctx):
 
     assert workload_path(state_out, ctx, BIGQUERY_CATALOG_PATH).exists()
     assert workload_path(state_out, ctx, POSTGRESQL_1_CATALOG_PATH).exists()
+
+
+def test_catalog_files_hold_no_passwords(ctx):
+    """Catalog files reference passwords that the service environment carries."""
+    state_in, _ = build_coordinator_state()
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    environment = _services(state_out)["trino"]["environment"]
+    secrets = [*CATALOG_PASSWORD_ENV.values(), environment["JAVA_TRUSTSTORE_PWD"]]
+    catalog_dir = workload_path(state_out, ctx, "/usr/lib/trino/etc/catalog")
+    for path in catalog_dir.iterdir():
+        content = path.read_text()
+        assert not [secret for secret in secrets if secret in content], path.name
+    assert "connection-password=${ENV:CATALOG_PASS_MYSQL}\n" in (
+        (catalog_dir / "mysql.properties").read_text()
+    )
+    assert "sslrootcertpassword=${ENV:JAVA_TRUSTSTORE_PWD}" in (
+        workload_path(state_out, ctx, POSTGRESQL_1_CATALOG_PATH).read_text()
+    )
+    assert CATALOG_PASSWORD_ENV.items() <= environment.items()
+
+
+def test_worker_sets_catalog_passwords(ctx):
+    """A worker puts the coordinator's catalog passwords in its own environment."""
+    state_in, ids = build_worker_state()
+
+    state_out = ctx.run(ctx.on.relation_changed(ids.worker_relation), state_in)
+
+    environment = _services(state_out)["trino"]["environment"]
+    assert CATALOG_PASSWORD_ENV.items() <= environment.items()
 
 
 def test_worker_uses_password_authentication(ctx):
@@ -909,6 +943,91 @@ def test_prometheus_token_rotation_changes_restart_hash(ctx):
     token_file = workload_path(state_out, ctx, "/usr/lib/trino/etc/credentials/metrics.token")
     assert token_file.read_text() == "test-new-value"
     assert _services(state_out)["trino"]["environment"]["CATALOG_STATE_HASH"] != original_hash
+
+
+def _rotate_secret(ctx, state, secret_id, content):
+    """Run `secret_changed` for a new revision of a catalog secret, then an unchanged reconcile.
+
+    Returns:
+        A tuple of (the state after `secret_changed`, the state after the reconcile).
+    """
+    state = refresh_catalog_execs(carry_forward(state), ctx)
+    secret = next(item for item in state.secrets if item.id == secret_id)
+    rotated = dataclasses.replace(secret, latest_content=content)
+    state = dataclasses.replace(
+        state, secrets={item for item in state.secrets if item.id != secret_id} | {rotated}
+    )
+    changed = ctx.run(ctx.on.secret_changed(rotated), state)
+    settled = ctx.run(ctx.on.config_changed(), refresh_catalog_execs(carry_forward(changed), ctx))
+    return changed, settled
+
+
+def test_sql_replica_password_rotation_changes_only_the_environment(ctx):
+    """A rotated replica password reaches the environment; catalog files stay unchanged."""
+    state_in, ids = build_coordinator_state()
+    configured = ctx.run(ctx.on.config_changed(), state_in)
+    environment = _services(configured)["trino"]["environment"]
+    properties = {
+        path: workload_path(configured, ctx, path).read_text()
+        for path in (POSTGRESQL_1_CATALOG_PATH, POSTGRESQL_1_DEVELOPER_CATALOG_PATH)
+    }
+    rotated_replicas = POSTGRESQL_REPLICA_SECRET.replace("pwd2", "pwd2-rotated")
+
+    changed, settled = _rotate_secret(
+        ctx,
+        configured,
+        ids.postgresql,
+        {"replicas": rotated_replicas, "cert": POSTGRESQL_REPLICA_CERT},
+    )
+
+    changed_environment = _services(changed)["trino"]["environment"]
+    assert changed_environment["CATALOG_PASS_POSTGRESQL_2D1"] == "pwd2-rotated"  # nosec B105
+    assert (
+        changed_environment["CATALOG_PASS_POSTGRESQL_2D1__DEVELOPER"]
+        == environment["CATALOG_PASS_POSTGRESQL_2D1__DEVELOPER"]
+    )
+    assert changed_environment["CATALOG_STATE_HASH"] == environment["CATALOG_STATE_HASH"]
+    for path, content in properties.items():
+        assert workload_path(changed, ctx, path).read_text() == content
+    assert _services(settled) == _services(changed)
+
+
+def test_prometheus_password_rotation_changes_only_the_environment(ctx):
+    """A rotated basic authentication password reaches the environment, not the catalog file."""
+    secret = observer_secret({"user": "metrics-reader", "password": "test-old-value"})  # nosec B105
+    catalog_config = yaml.safe_dump(
+        {
+            "catalogs": {"metrics": {"backend": "prometheus", "secret-id": secret.id}},
+            "backends": {
+                "prometheus": {
+                    "connector": "prometheus",
+                    "url": "https://prometheus.example.com",
+                }
+            },
+        }
+    )
+    state_in, _ = build_coordinator_state(
+        config={"catalog-config": catalog_config}, extra_secrets=(secret,)
+    )
+    configured = ctx.run(ctx.on.config_changed(), state_in)
+    environment = _services(configured)["trino"]["environment"]
+    properties_path = "/usr/lib/trino/etc/catalog/metrics.properties"
+    properties = workload_path(configured, ctx, properties_path).read_text()
+    assert "prometheus.auth.password=${ENV:CATALOG_PASS_METRICS}\n" in properties
+    assert environment["CATALOG_PASS_METRICS"] == "test-old-value"  # nosec B105
+
+    changed, settled = _rotate_secret(
+        ctx,
+        configured,
+        secret.id,
+        {"user": "metrics-reader", "password": "test-new-value"},  # nosec B105
+    )
+
+    changed_environment = _services(changed)["trino"]["environment"]
+    assert changed_environment["CATALOG_PASS_METRICS"] == "test-new-value"  # nosec B105
+    assert changed_environment["CATALOG_STATE_HASH"] == environment["CATALOG_STATE_HASH"]
+    assert workload_path(changed, ctx, properties_path).read_text() == properties
+    assert _services(settled) == _services(changed)
 
 
 @pytest.mark.parametrize(
@@ -1625,7 +1744,7 @@ def test_dropped_cidr_warning_logged_on_every_reconcile(ctx, monkeypatch, caplog
     with caplog.at_level(logging.WARNING):
         mid = ctx.run(ctx.on.config_changed(), state_in)
         caplog.clear()
-        ctx.run(ctx.on.config_changed(), mid)
+        ctx.run(ctx.on.config_changed(), carry_forward(mid))
 
     warnings = [
         r for r in caplog.records if r.levelno == logging.WARNING and "fd00::/8" in r.message
@@ -1634,6 +1753,19 @@ def test_dropped_cidr_warning_logged_on_every_reconcile(ctx, monkeypatch, caplog
 
 
 # --- Batch 4: precedence with additional-jvm-options -----------------------
+
+
+def test_add_opens_options_for_other_packages_keep_the_default(ctx):
+    """A user `--add-opens` for another package does not drop the BigQuery default."""
+    state_in, _ = build_coordinator_state(
+        config={"additional-jvm-options": "--add-opens=java.base/java.lang=ALL-UNNAMED"}
+    )
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    jvm_config = workload_path(state_out, ctx, JVM_CONFIG_PATH).read_text().splitlines()
+    assert "--add-opens=java.base/java.nio=ALL-UNNAMED" in jvm_config
+    assert "--add-opens=java.base/java.lang=ALL-UNNAMED" in jvm_config
 
 
 def test_override_changes_jvm_only_oauth_property_unchanged(ctx, monkeypatch):
