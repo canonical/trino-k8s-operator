@@ -81,18 +81,19 @@ def password_reference(catalog_name):
     return f"${{ENV:{password_env_var(catalog_name)}}}"
 
 
-def _parse_tls_ca(content, label):
+def _parse_tls_ca(content, label, url):
     """Return the PEM `tls-ca` field of a secret, or None when absent.
 
     Args:
         content: The Juju secret content.
         label: The connector name used in error messages.
+        url: The backend URL, which must use HTTPS when `tls-ca` is set.
 
     Returns:
         The validated PEM certificate, or None.
 
     Raises:
-        CatalogConfigError: If the field is not a valid PEM certificate.
+        CatalogConfigError: If the field is not a valid PEM certificate or the URL is not HTTPS.
     """
     if "tls-ca" not in content:
         return None
@@ -103,6 +104,8 @@ def _parse_tls_ca(content, label):
         x509.load_pem_x509_certificate(certificate.encode())
     except ValueError:
         raise CatalogConfigError(f"{label} tls-ca must be a valid PEM certificate") from None
+    if urlparse(url).scheme != "https":
+        raise CatalogConfigError(f"{label} tls-ca requires an https url")
     return certificate
 
 
@@ -339,7 +342,7 @@ class PrometheusCatalog(CatalogBase):
                 "Prometheus secret-id must reference a readable, granted secret"
             ) from None
         certs = {}
-        certificate = _parse_tls_ca(content, "Prometheus")
+        certificate = _parse_tls_ca(content, "Prometheus", self.backend["url"])
         if certificate:
             certs[f"prometheus-ca-{self.name}"] = certificate
 
@@ -412,7 +415,7 @@ class OpenSearchCatalog(CatalogBase):
                 "OpenSearch secret-id must reference a readable, granted secret"
             ) from None
         certs = {}
-        certificate = _parse_tls_ca(content, "OpenSearch")
+        certificate = _parse_tls_ca(content, "OpenSearch", self.backend["url"])
         if certificate:
             certs[f"opensearch-catalog-ca-{self.name}"] = certificate
 

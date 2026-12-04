@@ -256,6 +256,17 @@ class TestPrometheusCatalog(TestCase):
         self.assertEqual(rendered.credentials, {})
         self.assertNotIn("prometheus.auth.", rendered.properties["metrics"])
 
+    def test_tls_ca_with_http_url_is_rejected(self):
+        """A `tls-ca` field is rejected when the URL does not use HTTPS."""
+        charm = FakeCharm(secrets={"secret:1": FakeSecret({"tls-ca": create_test_certificate()})})
+        with self.assertRaisesRegex(ValueError, "tls-ca requires an https url"):
+            PrometheusCatalog(
+                charm,
+                "metrics",
+                {"secret-id": "secret:1"},
+                {"connector": "prometheus", "url": "http://prometheus:9090"},
+            ).render()
+
     def test_invalid_authentication_is_rejected(self):
         """Secrets reject incomplete authentication and empty TLS CA values."""
         for content in (
@@ -363,6 +374,17 @@ class TestOpenSearchCatalog(TestCase):
                     OpenSearchCatalog(
                         FakeCharm(), "logs", {}, {"connector": "opensearch", **backend}
                     ).render()
+
+    def test_tls_ca_with_http_url_is_rejected(self):
+        """A `tls-ca` field is rejected when the URL does not use HTTPS."""
+        charm = FakeCharm(secrets={"secret:1": FakeSecret({"tls-ca": create_test_certificate()})})
+        with self.assertRaisesRegex(CatalogConfigError, "tls-ca requires an https url"):
+            OpenSearchCatalog(
+                charm,
+                "logs",
+                {"secret-id": "secret:1"},
+                {"connector": "opensearch", "url": "http://opensearch:9200"},
+            ).render()
 
     def test_invalid_secret_is_rejected(self):
         """Secrets reject partial credentials, multiline values and empty content."""
