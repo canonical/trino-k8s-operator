@@ -89,6 +89,7 @@ parts:
       plugin/google-sheets: usr/lib/trino/plugin/google-sheets
       plugin/redshift: usr/lib/trino/plugin/redshift
       plugin/mysql: usr/lib/trino/plugin/mysql
+      plugin/opensearch: usr/lib/trino/plugin/opensearch
       plugin/password-authenticators: usr/lib/trino/plugin/password-authenticators # yamllint disable-line
       plugin/postgresql: usr/lib/trino/plugin/postgresql
       plugin/prometheus: usr/lib/trino/plugin/prometheus

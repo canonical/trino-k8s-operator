@@ -69,15 +69,19 @@ def parse_log_level_overrides(value: Optional[str]) -> dict:
     return overrides
 
 
-class PrometheusConfigError(ValueError):
+class CatalogConfigError(ValueError):
+    """An operator-facing catalog validation error containing no secret values."""
+
+
+class PrometheusConfigError(CatalogConfigError):
     """An operator-facing Prometheus validation error containing no secret values."""
 
 
-def _prometheus_duration(value, property_name):
-    """Convert a Prometheus duration to seconds without echoing its value."""
+def _duration_seconds(value, property_name):
+    """Convert a connector duration to seconds without echoing its value."""
     match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(ns|us|ms|s|m|h|d)\s*", value)
     if not match:
-        raise PrometheusConfigError(f"{property_name} must be a duration such as 10s or 5m")
+        raise CatalogConfigError(f"{property_name} must be a duration such as 10s or 5m")
     scales = {
         "ns": "0.000000001",
         "us": "0.000001",
@@ -90,12 +94,19 @@ def _prometheus_duration(value, property_name):
     return Decimal(match[1]) * Decimal(scales[match[2]])
 
 
-def _validate_prometheus_url(backend):
-    """Reject invalid endpoints without exposing any embedded credentials."""
-    endpoint = backend.get("url")
+def _is_http_endpoint(endpoint, host_port_only=False):
+    """Check an HTTP(S) endpoint without exposing any embedded credentials.
+
+    Args:
+        endpoint: The URL to check.
+        host_port_only: Require an explicit port and reject a path, query or fragment.
+
+    Returns:
+        Whether the endpoint is valid.
+    """
     try:
         uri = urlparse(endpoint) if isinstance(endpoint, str) else None
-        valid_uri = (
+        return (
             uri is not None
             and uri.scheme in {"http", "https"}
             and bool(uri.hostname)
@@ -103,10 +114,40 @@ def _validate_prometheus_url(backend):
             and uri.password is None
             and (uri.port is None or uri.port > 0)
             and not any(character.isspace() for character in endpoint)
+            and (
+                not host_port_only
+                or (
+                    uri.port is not None
+                    and uri.path in {"", "/"}
+                    and not (uri.params or uri.query or uri.fragment)
+                )
+            )
         )
     except ValueError:
-        valid_uri = False
-    if not valid_uri:
+        return False
+
+
+def _parse_backend_properties(backend, label):
+    """Parse a backend's `config` text into unique single-line properties."""
+    parser = ConfigParser(interpolation=None, delimiters=("=",), comment_prefixes=("#", "!"))
+    parser.optionxform = str
+    try:
+        parser.read_string("[properties]\n" + (backend.get("config") or ""))
+    except (ConfigParserError, TypeError):
+        raise CatalogConfigError(
+            f"{label} config must contain unique key=value properties"
+        ) from None
+    if parser.sections() != ["properties"] or parser.defaults():
+        raise CatalogConfigError(f"{label} config must contain only key=value properties")
+    properties = dict(parser["properties"])
+    if any("\n" in value for value in properties.values()):
+        raise CatalogConfigError(f"{label} config properties must each occupy one line")
+    return properties
+
+
+def _validate_prometheus_url(backend):
+    """Reject invalid endpoints without exposing any embedded credentials."""
+    if not _is_http_endpoint(backend.get("url")):
         raise PrometheusConfigError(
             "Prometheus url must be an HTTP(S) endpoint without credentials"
         )
@@ -142,18 +183,7 @@ def validate_prometheus_headers(properties, basic_auth=False):
 def validate_prometheus_backend(backend):
     """Validate Prometheus settings before rendering or applying workload files."""
     _validate_prometheus_url(backend)
-
-    parser = ConfigParser(interpolation=None, delimiters=("=",), comment_prefixes=("#", "!"))
-    parser.optionxform = str
-    try:
-        parser.read_string("[prometheus]\n" + (backend.get("config") or ""))
-    except (ConfigParserError, TypeError):
-        raise PrometheusConfigError(
-            "Prometheus config must contain unique key=value properties"
-        ) from None
-    if parser.sections() != ["prometheus"] or parser.defaults():
-        raise PrometheusConfigError("Prometheus config must contain only key=value properties")
-    properties = dict(parser["prometheus"])
+    properties = _parse_backend_properties(backend, "Prometheus")
     durations = {
         "prometheus.query.chunk.size.duration": ("1d", Decimal("0.001")),
         "prometheus.max.query.range.duration": ("21d", Decimal("0.001")),
@@ -170,11 +200,9 @@ def validate_prometheus_backend(backend):
             "Prometheus config contains an unknown or charm-managed property; "
             "use backend.url and the Juju secret for endpoint and authentication"
         )
-    if any("\n" in value for value in properties.values()):
-        raise PrometheusConfigError("Prometheus config properties must each occupy one line")
     seconds = {}
     for property_name, (default, minimum) in durations.items():
-        seconds[property_name] = _prometheus_duration(
+        seconds[property_name] = _duration_seconds(
             properties.get(property_name, default), property_name
         )
         if seconds[property_name] < minimum:
@@ -193,6 +221,45 @@ def validate_prometheus_backend(backend):
             "prometheus.case-insensitive-name-matching must be true or false"
         )
     validate_prometheus_headers(properties)
+    return properties
+
+
+def validate_opensearch_backend(backend):
+    """Validate OpenSearch settings before rendering or applying workload files."""
+    if not _is_http_endpoint(backend.get("url"), host_port_only=True):
+        raise CatalogConfigError(
+            "OpenSearch url must be an HTTP(S) host and port without credentials or a path"
+        )
+    properties = _parse_backend_properties(backend, "OpenSearch")
+    durations = {
+        "opensearch.scroll-timeout",
+        "opensearch.request-timeout",
+        "opensearch.connect-timeout",
+        "opensearch.backoff-init-delay",
+        "opensearch.backoff-max-delay",
+        "opensearch.max-retry-time",
+        "opensearch.node-refresh-interval",
+    }
+    booleans = {
+        "opensearch.ignore-publish-address",
+        "opensearch.projection-pushdown-enabled",
+        "opensearch.tls.verify-hostnames",
+    }
+    allowed = durations | booleans | {"opensearch.default-schema-name", "opensearch.scroll-size"}
+    if set(properties) - allowed:
+        raise CatalogConfigError(
+            "OpenSearch config contains an unknown or charm-managed property; "
+            "use backend.url and the Juju secret for endpoint, TLS and authentication"
+        )
+    for property_name in durations & set(properties):
+        if _duration_seconds(properties[property_name], property_name) < Decimal("0.001"):
+            raise CatalogConfigError(f"{property_name} must be at least 1ms")
+    scroll_size = properties.get("opensearch.scroll-size", "1000")
+    if not re.fullmatch(r"[0-9]+", scroll_size) or not 1 <= int(scroll_size) <= 2**31 - 1:
+        raise CatalogConfigError("opensearch.scroll-size must be an integer of at least 1")
+    for property_name in booleans & set(properties):
+        if properties[property_name].lower() not in {"true", "false"}:
+            raise CatalogConfigError(f"{property_name} must be true or false")
     return properties
 
 
@@ -439,12 +506,17 @@ class CharmConfig(BaseConfigModel):
         backends = parsed["backends"]
         if not isinstance(parsed["catalogs"], dict) or not isinstance(backends, dict):
             raise ValueError("catalog-config catalogs and backends must be mappings")
+        validators = {
+            "prometheus": ("Prometheus", validate_prometheus_backend),
+            "opensearch": ("OpenSearch", validate_opensearch_backend),
+        }
         for name, backend in backends.items():
-            if isinstance(backend, dict) and backend.get("connector") == "prometheus":
+            if isinstance(backend, dict) and backend.get("connector") in validators:
+                label, validate = validators[backend["connector"]]
                 try:
-                    validate_prometheus_backend(backend)
-                except PrometheusConfigError as error:
-                    raise ValueError(f"Prometheus backend {name!r}: {error}") from None
+                    validate(backend)
+                except CatalogConfigError as error:
+                    raise ValueError(f"{label} backend {name!r}: {error}") from None
         return v
 
     @validator("postgresql_catalog_config")

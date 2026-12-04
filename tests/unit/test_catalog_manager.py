@@ -11,16 +11,19 @@ from catalog_manager import (
     BigqueryCatalog,
     GsheetCatalog,
     HiveCatalog,
+    OpenSearchCatalog,
     PrometheusCatalog,
     RenderedCatalog,
     password_env_var,
 )
+from config import CatalogConfigError
 from sql_catalog import RedshiftCatalog, SqlCatalog
 from tests.unit.helpers import create_test_certificate
 
 CREDENTIAL_DIR = Path("/usr/lib/trino/etc/credentials")
 TRUSTSTORE_PATH = Path("/usr/lib/trino/etc/conf/truststore.jks")
 AUTH_VALUE = "test-basic-value"
+MULTILINE_AUTH_VALUE = "line1\nline2"
 
 
 class FakeSecret:
@@ -253,6 +256,17 @@ class TestPrometheusCatalog(TestCase):
         self.assertEqual(rendered.credentials, {})
         self.assertNotIn("prometheus.auth.", rendered.properties["metrics"])
 
+    def test_tls_ca_with_http_url_is_rejected(self):
+        """A `tls-ca` field is rejected when the URL does not use HTTPS."""
+        charm = FakeCharm(secrets={"secret:1": FakeSecret({"tls-ca": create_test_certificate()})})
+        with self.assertRaisesRegex(ValueError, "tls-ca requires an https url"):
+            PrometheusCatalog(
+                charm,
+                "metrics",
+                {"secret-id": "secret:1"},
+                {"connector": "prometheus", "url": "http://prometheus:9090"},
+            ).render()
+
     def test_invalid_authentication_is_rejected(self):
         """Secrets reject incomplete authentication and empty TLS CA values."""
         for content in (
@@ -268,6 +282,126 @@ class TestPrometheusCatalog(TestCase):
                         "metrics",
                         {"secret-id": "secret:1"},
                         {"connector": "prometheus", "url": "http://prometheus:9090"},
+                    ).render()
+
+
+class TestOpenSearchCatalog(TestCase):
+    """Tests for `OpenSearchCatalog.render`."""
+
+    def test_render_without_authentication(self):
+        """An HTTP catalog renders without TLS, authentication or a secret."""
+        backend = {
+            "connector": "opensearch",
+            "url": "http://opensearch:9200",
+            "config": "opensearch.request-timeout=20s\n",
+        }
+
+        rendered = OpenSearchCatalog(FakeCharm(), "logs", {}, backend).render()
+
+        self.assertEqual(
+            rendered,
+            RenderedCatalog(
+                properties={
+                    "logs": (
+                        "connector.name=opensearch\n"
+                        "opensearch.host=opensearch\n"
+                        "opensearch.port=9200\n"
+                        "opensearch.request-timeout=20s\n"
+                    )
+                },
+                credentials={},
+                certs={},
+                env={},
+            ),
+        )
+
+    def test_render_with_password_and_custom_ca(self):
+        """HTTPS enables TLS, the password comes from the secret and the CA is collected."""
+        certificate = create_test_certificate()
+        secret = FakeSecret({"user": "reader", "password": AUTH_VALUE, "tls-ca": certificate})
+        charm = FakeCharm(secrets={"secret:1": secret})
+        backend = {
+            "connector": "opensearch",
+            "url": "https://opensearch.example.com:9200",
+            "config": "opensearch.tls.verify-hostnames=false\n",
+        }
+
+        rendered = OpenSearchCatalog(charm, "logs", {"secret-id": "secret:1"}, backend).render()
+
+        self.assertEqual(
+            rendered.properties["logs"],
+            "connector.name=opensearch\n"
+            "opensearch.host=opensearch.example.com\n"
+            "opensearch.port=9200\n"
+            "opensearch.tls.enabled=true\n"
+            "opensearch.security=PASSWORD\n"
+            "opensearch.auth.user=reader\n"
+            "opensearch.auth.password=${ENV:CATALOG_PASS_LOGS}\n"
+            "opensearch.tls.verify-hostnames=false\n",
+        )
+        self.assertEqual(rendered.credentials, {})
+        self.assertEqual(rendered.certs, {"opensearch-catalog-ca-logs": certificate})
+        self.assertEqual(rendered.env, {"CATALOG_PASS_LOGS": AUTH_VALUE})
+
+    def test_ca_only_secret_renders_without_authentication(self):
+        """A CA-only secret supports HTTPS without authentication."""
+        certificate = create_test_certificate()
+        charm = FakeCharm(secrets={"secret:1": FakeSecret({"tls-ca": certificate})})
+        backend = {"connector": "opensearch", "url": "https://opensearch:9200"}
+
+        rendered = OpenSearchCatalog(charm, "logs", {"secret-id": "secret:1"}, backend).render()
+
+        self.assertNotIn("opensearch.auth.", rendered.properties["logs"])
+        self.assertEqual(rendered.env, {})
+        self.assertEqual(rendered.certs, {"opensearch-catalog-ca-logs": certificate})
+
+    def test_invalid_backend_is_rejected(self):
+        """Invalid endpoints and properties fail validation before rendering."""
+        url = "https://opensearch:9200"
+        for backend in (
+            {"url": "https://opensearch"},
+            {"url": "https://opensearch:9200/path"},
+            {"url": "https://reader:secret@opensearch:9200"},
+            {"url": url, "config": "opensearch.tls.enabled=false\n"},
+            {"url": url, "config": "opensearch.request-timeout=0s\n"},
+            {"url": url, "config": "opensearch.scroll-timeout=soon\n"},
+            {"url": url, "config": "opensearch.scroll-size=0\n"},
+            {"url": url, "config": "opensearch.tls.verify-hostnames=maybe\n"},
+            {"url": url, "config": "opensearch.scroll-size=1\nopensearch.scroll-size=2\n"},
+        ):
+            with self.subTest(backend=backend):
+                with self.assertRaises(CatalogConfigError):
+                    OpenSearchCatalog(
+                        FakeCharm(), "logs", {}, {"connector": "opensearch", **backend}
+                    ).render()
+
+    def test_tls_ca_with_http_url_is_rejected(self):
+        """A `tls-ca` field is rejected when the URL does not use HTTPS."""
+        charm = FakeCharm(secrets={"secret:1": FakeSecret({"tls-ca": create_test_certificate()})})
+        with self.assertRaisesRegex(CatalogConfigError, "tls-ca requires an https url"):
+            OpenSearchCatalog(
+                charm,
+                "logs",
+                {"secret-id": "secret:1"},
+                {"connector": "opensearch", "url": "http://opensearch:9200"},
+            ).render()
+
+    def test_invalid_secret_is_rejected(self):
+        """Secrets reject partial credentials, multiline values and empty content."""
+        for content in (
+            {"user": "reader"},
+            {"user": "reader", "password": MULTILINE_AUTH_VALUE},
+            {"tls-ca": "not a certificate"},
+            {},
+        ):
+            with self.subTest(content=content):
+                charm = FakeCharm(secrets={"secret:1": FakeSecret(content)})
+                with self.assertRaises(CatalogConfigError):
+                    OpenSearchCatalog(
+                        charm,
+                        "logs",
+                        {"secret-id": "secret:1"},
+                        {"connector": "opensearch", "url": "https://opensearch:9200"},
                     ).render()
 
 

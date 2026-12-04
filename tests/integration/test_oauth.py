@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 OAUTH_INTEGRATOR_NAME = "oauth-external-idp-integrator"
 OAUTH_INTEGRATOR_CHANNEL = "latest/edge"
 CERTIFICATES_NAME = "self-signed-certificates"
-CERTIFICATES_CHANNEL = "latest/edge"
+CERTIFICATES_CHANNEL = "1/stable"
 TRINO_CONFIG_PATH = "/usr/lib/trino/etc/config.properties"
 
 OAUTH_STUB_CONFIG = {
