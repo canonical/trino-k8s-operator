@@ -465,7 +465,7 @@ class TestPostgresqlCatalogRelation:
 
     def test_17_tls_connection(self, juju: jubilant.Juju):
         """Catalog uses TLS when PG has certificates enabled."""
-        juju.deploy("self-signed-certificates", channel="latest/edge")
+        juju.deploy("self-signed-certificates", channel="1/stable")
         wait_for_apps(juju, ["self-signed-certificates"], status="active", timeout=600)
 
         juju.integrate(
