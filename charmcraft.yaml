@@ -370,3 +370,16 @@ config:
         This should be equal to or greater than your requests.
         eg. 1
       type: string
+    tcp-keepalive-time:
+      description: |
+        Seconds a TCP connection with keepalive enabled can stay silent before the kernel
+        starts probing the other end. The charm sets it on the pod as the
+        `net.ipv4.tcp_keepalive_time` sysctl, with a 10 second probe interval and 6 probes,
+        so a connection whose peer is gone fails about this many seconds plus 60 after it
+        went silent. It affects only sockets that enable keepalive, such as PostgreSQL
+        catalogs with `tcpKeepAlive=true` in their JDBC parameters.
+        0 leaves the cluster defaults. Requires Kubernetes 1.29 or later, where these are
+        safe sysctls: an older kubelet refuses to start a pod that sets them. Changing the
+        value restarts the pods one at a time. eg. 60
+      type: int
+      default: 0
