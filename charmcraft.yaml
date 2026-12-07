@@ -378,8 +378,10 @@ config:
         so a connection whose peer is gone fails about this many seconds plus 60 after it
         went silent. It affects only sockets that enable keepalive, such as PostgreSQL
         catalogs with `tcpKeepAlive=true` in their JDBC parameters.
-        0 leaves the cluster defaults. Requires Kubernetes 1.29 or later, where these are
-        safe sysctls: an older kubelet refuses to start a pod that sets them. Changing the
-        value restarts the pods one at a time. eg. 60
+        A non-zero value replaces any of these sysctls set outside the charm. 0 leaves the
+        cluster defaults, and removes only the sysctls the charm set.
+        Requires Kubernetes 1.29 or later, where these are safe sysctls: an older kubelet
+        refuses to start a pod that sets them. Changing the value restarts the pods one at a
+        time. eg. 60
       type: int
       default: 0
