@@ -19,7 +19,7 @@ from ops.testing import Context
 from charm import TrinoK8SCharm
 from pod_sysctls import OWNED_ANNOTATION, PATCH_ATTEMPTS
 from tests.unit.conftest import _CHARMCRAFT, _charm_meta
-from tests.unit.helpers import MODEL_NAME, build_coordinator_state
+from tests.unit.helpers import MODEL_NAME, build_coordinator_state, build_worker_state
 
 APP_NAME = "trino-k8s"
 KEEPALIVE_60 = [
@@ -118,6 +118,19 @@ def test_sets_keepalive_sysctls_and_records_them(sysctl_ctx):
         "resourceVersion": "7",
         "annotations": {OWNED_ANNOTATION: OWNED},
     }
+
+
+def test_worker_sets_keepalive_sysctls_from_its_own_config(sysctl_ctx):
+    """A worker application's leader patches its own StatefulSet from its own config."""
+    ctx, client = sysctl_ctx
+    client.get.return_value = _statefulset()
+    state_in, _ = build_worker_state(config={"tcp-keepalive-time": 60})
+
+    ctx.run(ctx.on.config_changed(), state_in)
+
+    body = _patch_body(client)
+    assert _sysctls(body) == KEEPALIVE_60
+    assert body["metadata"]["annotations"] == {OWNED_ANNOTATION: OWNED}
 
 
 def test_keeps_sysctls_it_does_not_manage(sysctl_ctx):

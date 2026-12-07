@@ -189,7 +189,8 @@ class TestBuildJdbcUrl(TestCase):
         url = handler._build_jdbc_url(pg, "mydb", 1, "preferSecondary")
         self.assertEqual(
             url,
-            "jdbc:postgresql://host1,host2:5432/mydb?targetServerType=preferSecondary&ssl=false",
+            "jdbc:postgresql://host1,host2:5432/mydb"
+            "?targetServerType=preferSecondary&tcpKeepAlive=true&ssl=false",
         )
 
     def test_tls_without_ca(self):

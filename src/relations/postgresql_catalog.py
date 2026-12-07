@@ -487,6 +487,9 @@ class PostgresqlCatalogRelationHandler(framework.Object):
     def _build_jdbc_url(self, pg, database, relation_id, target_server_type):
         """Build JDBC URL with auto-deduced SSL params.
 
+        TCP keepalive is always on, so the `tcp-keepalive-time` pod sysctls apply to
+        these connections and a read on a dead connection fails instead of hanging.
+
         Args:
             pg: The PostgresqlRelationModel with connection data.
             database: The database name.
@@ -496,7 +499,7 @@ class PostgresqlCatalogRelationHandler(framework.Object):
         Returns:
             The complete JDBC URL string.
         """
-        params = [f"targetServerType={target_server_type}"]
+        params = [f"targetServerType={target_server_type}", "tcpKeepAlive=true"]
 
         if pg.tls:
             params.append("ssl=true")
