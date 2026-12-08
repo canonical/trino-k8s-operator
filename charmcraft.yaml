@@ -376,8 +376,11 @@ config:
         starts probing the other end. The charm sets it on the pod as the
         `net.ipv4.tcp_keepalive_time` sysctl, with a 10 second probe interval and 6 probes,
         so a connection whose peer is gone fails about this many seconds plus 60 after it
-        went silent. It affects only sockets that enable keepalive, such as PostgreSQL
-        catalogs with `tcpKeepAlive=true` in their JDBC parameters.
+        went silent. It affects only sockets that enable keepalive: PostgreSQL catalogs
+        from the `postgresql` relation always do, and catalogs in `catalog-config` do when
+        their JDBC parameters include `tcpKeepAlive=true`.
+        Config is per application and catalog reads run on the workers, so in a
+        coordinator and worker deployment set it on the worker application.
         A non-zero value replaces any of these sysctls set outside the charm. 0 leaves the
         cluster defaults, and removes only the sysctls the charm set.
         Requires Kubernetes 1.29 or later, where these are safe sysctls: an older kubelet
