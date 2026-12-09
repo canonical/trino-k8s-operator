@@ -1168,6 +1168,49 @@ def test_opensearch_invalid_input_blocks_unit(ctx, backend_config, content, mess
     assert AUTH_VALUE not in state_out.unit_status.message
 
 
+def test_opensearch_password_rotation_changes_only_the_environment(ctx):
+    """A rotated password reaches the environment, not the catalog file."""
+    secret = observer_secret({"user": "reader", "password": "test-old-value"})  # nosec B105
+    state_in, _ = build_coordinator_state(
+        config={"catalog-config": _opensearch_catalog_config(secret)}, extra_secrets=(secret,)
+    )
+    configured = ctx.run(ctx.on.config_changed(), state_in)
+    environment = _services(configured)["trino"]["environment"]
+    properties_path = "/usr/lib/trino/etc/catalog/logs.properties"
+    properties = workload_path(configured, ctx, properties_path).read_text()
+    assert "opensearch.auth.password=${ENV:CATALOG_PASS_LOGS}\n" in properties
+    assert environment["CATALOG_PASS_LOGS"] == "test-old-value"  # nosec B105
+
+    changed, settled = _rotate_secret(
+        ctx,
+        configured,
+        secret.id,
+        {"user": "reader", "password": "test-new-value"},  # nosec B105
+    )
+
+    changed_environment = _services(changed)["trino"]["environment"]
+    assert changed_environment["CATALOG_PASS_LOGS"] == "test-new-value"  # nosec B105
+    assert changed_environment["CATALOG_STATE_HASH"] == environment["CATALOG_STATE_HASH"]
+    assert workload_path(changed, ctx, properties_path).read_text() == properties
+    assert _services(settled) == _services(changed)
+
+
+def test_unknown_catalog_key_blocks_with_the_key_name(ctx):
+    """A schema error names the offending key instead of a generic message."""
+    catalog_config = yaml.safe_dump(
+        {
+            "catalogs": {"logs": {"backend": "search", "secretid": "secret:1"}},
+            "backends": {"search": {"connector": "opensearch", "url": "http://opensearch:9200"}},
+        }
+    )
+    state_in, _ = build_coordinator_state(config={"catalog-config": catalog_config})
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    assert isinstance(state_out.unit_status, BlockedStatus)
+    assert "secretid" in state_out.unit_status.message
+
+
 def test_per_replica_params_override_backend_params(ctx):
     """Per-replica params override backend params in rendered catalog files.
 

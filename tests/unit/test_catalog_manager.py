@@ -368,6 +368,7 @@ class TestOpenSearchCatalog(TestCase):
             {"url": url, "config": "opensearch.scroll-size=0\n"},
             {"url": url, "config": "opensearch.tls.verify-hostnames=maybe\n"},
             {"url": url, "config": "opensearch.scroll-size=1\nopensearch.scroll-size=2\n"},
+            {"url": url, "params": "x"},
         ):
             with self.subTest(backend=backend):
                 with self.assertRaises(CatalogConfigError):
