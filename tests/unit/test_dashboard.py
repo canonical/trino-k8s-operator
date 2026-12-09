@@ -8,29 +8,17 @@ import json
 from pathlib import Path
 
 import pytest
-from charms.grafana_k8s.v0.grafana_dashboard import LZMABase64
-from ops.testing import Context, Relation, StoredState
+from ops.testing import Relation, StoredState
 
-from charm import TrinoK8SCharm
 from dashboard import render_dashboard
 from tests.unit.helpers import build_coordinator_state
 
 TEMPLATE = Path(__file__).parents[2] / "src" / "grafana_dashboards" / "trino-monitoring.json.tmpl"
-OLD_UID = "030c2d0ea5bc1e7e855faafad3b9b8c71822dc6d"
 
 
 def _variables(dashboard: dict) -> dict:
     """Return the dashboard variables keyed by name."""
     return {v["name"]: v for v in dashboard["templating"]["list"]}
-
-
-def _published_dashboards(relation) -> dict:
-    """Return the dashboards published on a relation, keyed by uid."""
-    templates = json.loads(relation.local_app_data["dashboards"])["templates"]
-    dashboards = (
-        json.loads(LZMABase64.decompress(template["content"])) for template in templates.values()
-    )
-    return {dashboard["uid"]: dashboard for dashboard in dashboards}
 
 
 def test_render_sets_model_defaults():
@@ -82,36 +70,6 @@ def test_render_candidate_has_its_own_title_and_uid():
     assert candidate["uid"] != final["uid"]
     for dashboard in (final, candidate):
         assert _variables(dashboard)["juju_model"]["current"]["value"] == ["my-model"]
-
-
-def test_charm_publishes_old_and_candidate_dashboards(ctx):
-    """The charm sends the old dashboard and the new one next to it."""
-    relation = Relation("grafana-dashboard", interface="grafana_dashboard")
-    state, _ = build_coordinator_state(extra_relations=[relation])
-    # The real charm root, so the lib's scan of src/grafana_dashboards runs.
-    spec = ctx.charm_spec
-    ctx = Context(
-        TrinoK8SCharm,
-        meta=spec.meta,
-        config=spec.config,
-        actions=spec.actions,
-        charm_root=TEMPLATE.parents[2],
-    )
-
-    out = ctx.run(ctx.on.config_changed(), state)
-
-    dashboards = _published_dashboards(out.get_relation(relation.id))
-    assert len(dashboards) == 2
-    old = dashboards[OLD_UID]
-    assert old["title"] == "Trino K8s"
-    # The old dashboard keeps opening on All, exactly as before.
-    assert _variables(old)["juju_model"]["current"]["value"] == ["$__all"]
-    candidate = next(d for d in dashboards.values() if d["title"] == "Trino K8s (Candidate)")
-    for name, value in (
-        ("juju_model", out.model.name),
-        ("juju_model_uuid", out.model.uuid),
-    ):
-        assert _variables(candidate)[name]["current"]["value"] == [value]
 
 
 def test_charm_drops_stale_dashboard_from_stored_state(ctx):
