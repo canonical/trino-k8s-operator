@@ -355,6 +355,7 @@ class CharmConfig(BaseConfigModel):
     workload_memory_limits: Optional[str] = None
     workload_cpu_requests: Optional[str] = None
     workload_cpu_limits: Optional[str] = None
+    tcp_keepalive_time: int = 0
 
     # ── Enum / fixed-choice validators ────────────────────────────────────
 
@@ -484,6 +485,13 @@ class CharmConfig(BaseConfigModel):
         """Validate Kubernetes resource quantity fields when provided."""
         if v is not None:
             return _validate_k8s_quantity(v, field.name.replace("_", "-"))
+        return v
+
+    @validator("tcp_keepalive_time")
+    def validate_tcp_keepalive_time(cls, v):
+        """Validate tcp_keepalive_time is 0 (unset) or a value the kernel accepts."""
+        if not 0 <= v <= 32767:
+            raise ValueError(f"tcp-keepalive-time must be between 0 and 32767; got {v}")
         return v
 
     # ── YAML / JSON content validators ─────────────────────────────────────

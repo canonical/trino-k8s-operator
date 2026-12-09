@@ -88,6 +88,7 @@ from literals import (
     TRUSTSTORE_SECRET_LABEL,
 )
 from log import log_event_handler
+from pod_sysctls import PodSysctlPatch
 from relations.oauth import ClientConfigError, OAuthRelationHandler
 from relations.opensearch import OpensearchRelationHandler
 from relations.policy import PolicyRelationHandler
@@ -308,6 +309,7 @@ class TrinoK8SCharm(TypedCharmBase[CharmConfig]):
             resource_updates={self.name: resources},
             refresh_event=[self.on.trino_pebble_ready, self.on.config_changed],
         )
+        self.pod_sysctls = PodSysctlPatch(self)
 
     def _reconcile_hook(self, event):
         """Route any observed hook through the single reconciler.

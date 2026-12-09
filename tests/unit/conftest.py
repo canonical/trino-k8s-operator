@@ -68,10 +68,10 @@ def gateway_sleep(monkeypatch):
 def ctx():
     """Return a Scenario `Context` for the Trino charm.
 
-    The Kubernetes statefulset patch is mocked for the duration of the test so
+    The Kubernetes statefulset patches are mocked for the duration of the test so
     that charm initialisation does not reach out to a real cluster.
     """
-    with mock.patch("charm.KubernetesStatefulsetPatch"):
+    with mock.patch("charm.KubernetesStatefulsetPatch"), mock.patch("charm.PodSysctlPatch"):
         yield Context(
             TrinoK8SCharm,
             meta=_charm_meta(),
