@@ -365,6 +365,67 @@ class TestSqlCatalog(TestCase):
         self.assertEqual(info, info_before)
         self.assertEqual(backend, backend_before)
 
+    def test_catalog_params_merge_over_backend_params(self):
+        """Catalog `params` merge over the backend's; secret entry `params` are ignored."""
+        replicas = (
+            "rw:\n  user: trino\n  password: pwd1\n  suffix: _developer\n  params: ssl=false\n"
+            "ro:\n  user: trino_ro\n  password: pwd2\n  params: ssl=false\n"
+        )
+        charm = FakeCharm(secrets={"secret:4": FakeSecret({"replicas": replicas, "cert": ""})})
+        info = {
+            "database": "mydb",
+            "secret-id": "secret:4",
+            "params": {"ro": "targetServerType=preferSecondary"},
+        }
+        backend = {
+            "connector": "postgresql",
+            "url": "jdbc:postgresql://host:5432",
+            "params": "ssl=true&targetServerType=primary&socketTimeout=600",
+            "config": "",
+        }
+
+        rendered = SqlCatalog(charm, "pg1", info, backend).render()
+
+        url = "connection-url=jdbc:postgresql://host:5432/mydb?ssl=true"
+        self.assertIn(
+            f"{url}&targetServerType=preferSecondary&socketTimeout=600\n",
+            rendered.properties["pg1"],
+        )
+        self.assertIn(
+            f"{url}&targetServerType=primary&socketTimeout=600\n",
+            rendered.properties["pg1_developer"],
+        )
+
+    def test_secret_entry_params_are_deprecated(self):
+        """Without catalog `params`, secret entry `params` still apply and log a warning."""
+        replicas = "ro:\n  user: trino_ro\n  password: pwd2\n  params: ssl=false\n"
+        charm = FakeCharm(secrets={"secret:4": FakeSecret({"replicas": replicas, "cert": ""})})
+        info = {"database": "mydb", "secret-id": "secret:4"}
+        backend = {
+            "connector": "postgresql",
+            "url": "jdbc:postgresql://host:5432",
+            "params": "ssl=true",
+            "config": "",
+        }
+
+        with self.assertLogs("sql_catalog", level="WARNING"):
+            rendered = SqlCatalog(charm, "pg1", info, backend).render()
+
+        self.assertIn(
+            "connection-url=jdbc:postgresql://host:5432/mydb?ssl=false\n",
+            rendered.properties["pg1"],
+        )
+
+    def test_catalog_params_key_naming_no_secret_entry_raises(self):
+        """A catalog `params` key naming no secret entry raises ValueError."""
+        replicas = "ro:\n  user: trino_ro\n  password: pwd2\n"
+        charm = FakeCharm(secrets={"secret:4": FakeSecret({"replicas": replicas, "cert": ""})})
+        info = {"database": "mydb", "secret-id": "secret:4", "params": {"nope": "ssl=true"}}
+        backend = {"connector": "postgresql", "url": "jdbc:postgresql://host:5432", "config": ""}
+
+        with self.assertRaisesRegex(ValueError, "nope"):
+            SqlCatalog(charm, "pg1", info, backend).render()
+
 
 class TestRedshiftCatalog(TestCase):
     """Tests for `RedshiftCatalog.render`, which drops the database suffix."""

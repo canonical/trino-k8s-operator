@@ -96,14 +96,12 @@ rw:
   user: trino
   password: "pwd1" 
   suffix: _developer
-  params: ssl=true&sslmode=require&sslrootcert={SSL_PATH}&sslrootcertpassword={SSL_PWD}&targetServerType=primary
 ro:
   user: trino_ro
   password: "pwd2"
-  params: ssl=true&sslmode=require&sslrootcert={SSL_PATH}&sslrootcertpassword={SSL_PWD}&targetServerType=preferSecondary
 ```
 
-Each replica can declare its own `params` to override the backend-level `params` for that catalog file. This is the recommended pattern for controlling JDBC routing per replica where the rw replica targets the primary and the ro replica routes to secondaries. The backend-level `params` is used as a fallback for replicas that do not set their own.
+Each secret entry holds the credentials (`user`, `password`) and the optional catalog `suffix`. `params` in a secret entry is deprecated: it is still read when the catalog sets no `params` in `catalog-config` (see below), but connection settings then live outside the catalog definition, so prefer declaring `params` in `catalog-config` and migrating existing entries.
 
 If `params` is omitted from a replica, the backend's `params` applies to that replica unchanged.
 
@@ -225,6 +223,21 @@ backends:
 Note: the allowed fields change significantly by connector, see the Trino documentation on this [here](https://trino.io/docs/current/connector.html).
 
 The charm replaces `{SSL_PATH}` with the truststore path and `{SSL_PWD}` with `${ENV:JAVA_TRUSTSTORE_PWD}`, a reference that Trino resolves to the truststore password.
+
+A SQL catalog (PostgreSQL, MySQL or Redshift) can also set per-entry `params`, keyed by the secret's entry names. Each entry URL then gets the backend `params` with that entry's value merged in per key (the entry winning), so shared connection settings stay on the backend and only the per-entry differences live on the catalog:
+
+```
+catalogs:
+  mycatalog:
+    backend: my_postgresql
+    database: mydb
+    secret-id: <secret id>
+    params:
+      ro: targetServerType=preferSecondary
+      rw: targetServerType=primary
+```
+
+With the backend `params: ssl=true&sslmode=require&sslrootcert={SSL_PATH}&sslrootcertpassword={SSL_PWD}&socketTimeout=600&tcpKeepAlive=true`, the `ro` catalog file gets `targetServerType=preferSecondary` and the `rw` one `targetServerType=primary`; both keep the shared settings. An entry not named here uses the backend `params` unchanged, and a `params` key naming no secret entry blocks the charm until fixed.
 
 The catalog-config can be applied with the following:
 

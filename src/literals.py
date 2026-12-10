@@ -127,6 +127,7 @@ CATALOG_SCHEMA = {
     "project": {"type": "string", "nullable": True},
     "metasheet-id": {"type": "string", "nullable": True},
     "secret-id": {"type": "string"},
+    "params": {"type": "dict", "nullable": True, "valuesrules": {"type": "string"}},
 }
 
 SQL_BACKEND_SCHEMA = {
