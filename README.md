@@ -239,11 +239,10 @@ managed by the charm: files that are no longer described by `catalog-config` are
 manual edits are reverted on the next configuration change. Trino is restarted only when the
 rendered catalog content or a catalog password actually changes.
 
-Catalog files hold no passwords. A replica's `password`, and a Prometheus catalog's basic
-authentication `password`, are written as `${ENV:CATALOG_PASS_<NAME>}`, which Trino resolves from
-the service environment that the charm sets. `<NAME>` is the catalog name in upper case, with `_`
-doubled and any other character that is not a letter or digit written as `_` and its hex code:
-the password of `postgresql-1_developer` is in `CATALOG_PASS_POSTGRESQL_2D1__DEVELOPER`. Anything
+Catalog files hold no passwords. Every catalog's `password` is written as
+`${ENV:CATALOG_PASS_<NAME>}`, which Trino resolves from the service environment that the charm
+sets. `<NAME>` is the catalog name in upper case, with `_` doubled and any other character that is
+not a letter or digit written as `_` and its hex code: the password of `postgresql-1_developer` is in `CATALOG_PASS_POSTGRESQL_2D1__DEVELOPER`. Anything
 written literally into a backend's `params` or `config` is stored as written, so keep secrets out
 of both (see [Catalog management mode](#catalog-management-mode)).
 
@@ -280,9 +279,9 @@ backends:
   `/usr/lib/trino/etc/credentials/metrics.token`. Keep credentials out of `catalog-config`,
   including `prometheus.http.additional-headers`, and use HTTPS for authenticated remote endpoints.
 - **Private CA (optional):** add a `tls-ca` field with the PEM certificate to the same secret. A
-  secret containing only `tls-ca` works for HTTPS without authentication. The certificate is
-  installed in the JVM default truststore, which is shared across the workload; TLS verification
-  stays enabled.
+  secret containing only `tls-ca` works for HTTPS without authentication. `tls-ca` requires an
+  `https` URL and is rejected with `http`. The certificate is installed in the JVM default
+  truststore, which is shared across the workload; TLS verification stays enabled.
 - **Apply:** `juju config <coordinator-app> catalog-config=@catalog_config.yaml`.
 - **Validation:** invalid settings, authentication fields or certificates block the unit with a
   message and keep the last working catalog files and Pebble plan. Endpoint reachability and
@@ -290,6 +289,58 @@ backends:
 - **Updates:** later property changes and secret revisions are applied automatically and restart
   Trino when the rendered catalog changes, which can briefly interrupt queries. Removing the
   catalog, or switching away from bearer authentication, removes the obsolete token file.
+
+### OpenSearch catalogs
+
+The read-only [OpenSearch connector](https://trino.io/docs/479/connector/opensearch.html)
+queries an existing OpenSearch 1.1.0 or later cluster. It needs no OpenSearch relation (the
+`opensearch` relation only serves Ranger audit), and every data node must be reachable from the
+coordinator and every worker.
+
+Merge an entry like this into your existing `catalog-config`:
+
+```yaml
+catalogs:
+  logs:
+    backend: search
+    secret-id: <secret-id>
+backends:
+  search:
+    connector: opensearch
+    url: https://opensearch.example.com:9200
+    config: |
+      opensearch.request-timeout=30s
+      opensearch.scroll-size=500
+```
+
+- **Endpoint and tuning:** use an HTTP(S) URL with a host and port, and no path. The charm sets
+  the host, port and TLS properties from it. Optional connector properties go in `config`; omitted
+  ones keep the Trino defaults, and the values above are examples, not defaults. Every duration
+  must be at least 1ms.
+- **Authentication (optional):** put `user` and `password` in a Juju secret, set its ID as
+  `secret-id` under the catalog and grant it to every Trino application with
+  `juju grant-secret <secret-id> <application>`. The user is rendered in the managed properties
+  file and the password is read from the Trino service environment. Keep credentials out of
+  `catalog-config`, including `config`, and use HTTPS.
+- **Private CA (optional):** add a `tls-ca` field with the PEM certificate to the same secret. A
+  secret containing only `tls-ca` works for HTTPS without authentication. `tls-ca` requires an
+  `https` URL and is rejected with `http`. The certificate is installed in the JVM default
+  truststore, which is shared across the workload, so a CA added for one catalog is trusted by all
+  of them; certificate verification stays enabled.
+- **Node addresses:** Trino discovers the data nodes and queries them at the addresses they
+  publish, so the certificates must cover the URL host and those addresses (use the DNS name, not
+  a pod IP). If the addresses are unreachable, set `opensearch.ignore-publish-address=true`; if
+  the certificates do not cover them, set `opensearch.tls.verify-hostnames=false`.
+- **Permissions and functions:** observed with OpenSearch 2.19, a restricted user needs
+  `cluster:monitor/nodes/info` and, on its indices, `read`, `indices:admin/get`,
+  `indices:admin/mappings/get` and `indices:admin/shards/search_shards`; `SHOW TABLES` also needs
+  `indices:monitor/settings/get` on all indices. The charm's access rules currently deny table
+  functions such as `raw_query`.
+- **Apply:** `juju config <coordinator-app> catalog-config=@catalog_config.yaml`.
+- **Validation:** invalid settings, credentials or certificates block the unit with a message and
+  keep the last working catalog files and Pebble plan.
+- **Updates:** property changes and secret revisions are applied automatically and restart Trino
+  when the rendered catalog changes, which can briefly interrupt queries.
 
 ### Catalog management mode
 

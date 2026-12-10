@@ -8,17 +8,25 @@ import logging
 import string
 import textwrap
 from abc import ABC, abstractmethod
+from urllib.parse import urlparse
 
 import yaml
 from cryptography import x509
 from ops.model import SecretNotFoundError
 
 from config import (
+    CatalogConfigError,
     PrometheusConfigError,
+    validate_opensearch_backend,
     validate_prometheus_backend,
     validate_prometheus_headers,
 )
-from literals import BIGQUERY_BACKEND_SCHEMA, GSHEETS_BACKEND_SCHEMA, PROMETHEUS_BACKEND_SCHEMA
+from literals import (
+    BIGQUERY_BACKEND_SCHEMA,
+    GSHEETS_BACKEND_SCHEMA,
+    OPENSEARCH_BACKEND_SCHEMA,
+    PROMETHEUS_BACKEND_SCHEMA,
+)
 from utils import validate_keys
 
 logger = logging.getLogger(__name__)
@@ -71,6 +79,34 @@ def password_reference(catalog_name):
         The `${ENV:...}` reference to `password_env_var(catalog_name)`.
     """
     return f"${{ENV:{password_env_var(catalog_name)}}}"
+
+
+def _parse_tls_ca(content, label, url):
+    """Return the PEM `tls-ca` field of a secret, or None when absent.
+
+    Args:
+        content: The Juju secret content.
+        label: The connector name used in error messages.
+        url: The backend URL, which must use HTTPS when `tls-ca` is set.
+
+    Returns:
+        The validated PEM certificate, or None.
+
+    Raises:
+        CatalogConfigError: If the field is not a valid PEM certificate or the URL is not HTTPS.
+    """
+    if "tls-ca" not in content:
+        return None
+    certificate = content["tls-ca"]
+    if not isinstance(certificate, str) or not certificate.strip():
+        raise CatalogConfigError(f"{label} tls-ca must be a nonempty PEM certificate")
+    try:
+        x509.load_pem_x509_certificate(certificate.encode())
+    except ValueError:
+        raise CatalogConfigError(f"{label} tls-ca must be a valid PEM certificate") from None
+    if urlparse(url).scheme != "https":
+        raise CatalogConfigError(f"{label} tls-ca requires an https url")
+    return certificate
 
 
 @dataclasses.dataclass(frozen=True)
@@ -306,16 +342,8 @@ class PrometheusCatalog(CatalogBase):
                 "Prometheus secret-id must reference a readable, granted secret"
             ) from None
         certs = {}
-        if "tls-ca" in content:
-            certificate = content["tls-ca"]
-            if not isinstance(certificate, str) or not certificate.strip():
-                raise PrometheusConfigError("Prometheus tls-ca must be a nonempty PEM certificate")
-            try:
-                x509.load_pem_x509_certificate(certificate.encode())
-            except ValueError:
-                raise PrometheusConfigError(
-                    "Prometheus tls-ca must be a valid PEM certificate"
-                ) from None
+        certificate = _parse_tls_ca(content, "Prometheus", self.backend["url"])
+        if certificate:
             certs[f"prometheus-ca-{self.name}"] = certificate
 
         auth_fields = set(content) & {"user", "password", "bearer-token"}
@@ -361,6 +389,74 @@ class PrometheusCatalog(CatalogBase):
             env[password_env_var(self.name)] = secret_content["password"]
         catalog_content = "\n".join(lines) + "\n" + (self.backend.get("config") or "")
         return {self.name: catalog_content}, credentials, env
+
+
+class OpenSearchCatalog(CatalogBase):
+    """Class for handling the read-only OpenSearch connector."""
+
+    def _get_credentials(self):
+        """Validate the backend and fetch optional credentials and a TLS CA.
+
+        Returns:
+            A tuple of (user and password fields, certificates keyed by alias).
+
+        Raises:
+            CatalogConfigError: If the backend, authentication or TLS CA fields are invalid.
+        """
+        validate_keys(self.backend, OPENSEARCH_BACKEND_SCHEMA)
+        validate_opensearch_backend(self.backend)
+        if "secret-id" not in self.info:
+            return {}, {}
+
+        try:
+            content = self._get_secret_content(self.info["secret-id"])
+        except Exception:
+            raise CatalogConfigError(
+                "OpenSearch secret-id must reference a readable, granted secret"
+            ) from None
+        certs = {}
+        certificate = _parse_tls_ca(content, "OpenSearch", self.backend["url"])
+        if certificate:
+            certs[f"opensearch-catalog-ca-{self.name}"] = certificate
+
+        auth_fields = {field: content[field] for field in ("user", "password") if field in content}
+        if len(auth_fields) == 1 or (not auth_fields and not certs):
+            raise CatalogConfigError("OpenSearch requires user and password, or tls-ca")
+        if not all(
+            isinstance(value, str) and value.strip() and "\n" not in value and "\r" not in value
+            for value in auth_fields.values()
+        ):
+            raise CatalogConfigError(
+                "OpenSearch authentication fields must be nonempty single-line strings"
+            )
+        return auth_fields, certs
+
+    def _create_properties(self, secret_content):
+        """Create the OpenSearch properties.
+
+        Args:
+            secret_content: Validated user and password fields, empty without authentication.
+
+        Returns:
+            A tuple of (catalog properties, an empty credentials mapping, the
+            password keyed by its environment variable).
+        """
+        env = {}
+        uri = urlparse(self.backend["url"])
+        lines = [
+            "connector.name=opensearch",
+            f"opensearch.host={uri.hostname}",
+            f"opensearch.port={uri.port}",
+        ]
+        if uri.scheme == "https":
+            lines.append("opensearch.tls.enabled=true")
+        if secret_content:
+            lines.append("opensearch.security=PASSWORD")
+            lines.append(f"opensearch.auth.user={secret_content['user']}")
+            lines.append(f"opensearch.auth.password={password_reference(self.name)}")
+            env[password_env_var(self.name)] = secret_content["password"]
+        catalog_content = "\n".join(lines) + "\n" + (self.backend.get("config") or "")
+        return {self.name: catalog_content}, {}, env
 
 
 class HiveCatalog(CatalogBase):

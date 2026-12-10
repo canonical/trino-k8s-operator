@@ -25,6 +25,7 @@ from jinja2 import Environment, FileSystemLoader
 from ops.pebble import Error as PebbleError
 from ops.pebble import ExecError, PathError
 
+from config import CatalogConfigError
 from literals import BCRYPT_COST, BCRYPT_MAX_PASSWORD_BYTES, REPLICA_SCHEMA
 
 logger = logging.getLogger(__name__)
@@ -330,11 +331,11 @@ def validate_keys(data, schema):
         schema: the expected schema
 
     Raise:
-        ValueError: if the catalog does not match the schema.
+        CatalogConfigError: if the catalog does not match the schema.
     """
     v = Validator(schema)
     if not v.validate(data):
-        raise ValueError(f"Data does not conform to schema: {schema}")
+        raise CatalogConfigError(f"catalog configuration is invalid: {v.errors}")
 
 
 def create_postgresql_properties(cat_name, cat_info, backend, replicas):

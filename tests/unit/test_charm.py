@@ -52,6 +52,7 @@ from tests.unit.helpers import (
 )
 
 mock_incomplete_pebble_plan = {"services": {"trino": {"override": "replace"}}}
+AUTH_VALUE = "test-auth-value"
 
 logger = logging.getLogger(__name__)
 
@@ -1108,6 +1109,106 @@ def test_prometheus_invalid_update_preserves_running_catalog(
     recovered = ctx.run(ctx.on.config_changed(), refresh_catalog_execs(recovered, ctx))
     assert not isinstance(recovered.unit_status, BlockedStatus)
     assert _services(recovered) == original_services
+
+
+def _opensearch_catalog_config(secret, backend_config=""):
+    return yaml.safe_dump(
+        {
+            "catalogs": {"logs": {"backend": "search", "secret-id": secret.id}},
+            "backends": {
+                "search": {
+                    "connector": "opensearch",
+                    "url": "https://opensearch.example.com:9200",
+                    "config": backend_config,
+                }
+            },
+        }
+    )
+
+
+def test_opensearch_ca_uses_java_truststore(ctx):
+    """The catalog CA reaches the default truststore used by the HTTP client."""
+    certificate = create_test_certificate()
+    secret = observer_secret({"user": "reader", "password": AUTH_VALUE, "tls-ca": certificate})
+    state_in, _ = build_coordinator_state(
+        config={"catalog-config": _opensearch_catalog_config(secret)}, extra_secrets=(secret,)
+    )
+
+    with mock.patch("charm.reconcile_truststore") as reconcile:
+        state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    java_store_calls = [
+        call for call in reconcile.call_args_list if call.args[1].endswith("/lib/security/cacerts")
+    ]
+    assert len(java_store_calls) == 1
+    assert java_store_calls[0].args[3] == {"opensearch-catalog-ca-logs": certificate}
+    properties = workload_path(state_out, ctx, "/usr/lib/trino/etc/catalog/logs.properties")
+    assert "connector.name=opensearch\n" in properties.read_text()
+
+
+@pytest.mark.parametrize(
+    ("backend_config", "content", "message"),
+    [
+        ("opensearch.request-timeout=0s\n", {"user": "reader", "password": AUTH_VALUE}, "1ms"),
+        ("", {"user": "reader"}, "user and password"),
+    ],
+)
+def test_opensearch_invalid_input_blocks_unit(ctx, backend_config, content, message):
+    """Invalid settings or secrets block with guidance and never echo secret values."""
+    secret = observer_secret(content)
+    state_in, _ = build_coordinator_state(
+        config={"catalog-config": _opensearch_catalog_config(secret, backend_config)},
+        extra_secrets=(secret,),
+    )
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    assert isinstance(state_out.unit_status, BlockedStatus)
+    assert message in state_out.unit_status.message
+    assert AUTH_VALUE not in state_out.unit_status.message
+
+
+def test_opensearch_password_rotation_changes_only_the_environment(ctx):
+    """A rotated password reaches the environment, not the catalog file."""
+    secret = observer_secret({"user": "reader", "password": "test-old-value"})  # nosec B105
+    state_in, _ = build_coordinator_state(
+        config={"catalog-config": _opensearch_catalog_config(secret)}, extra_secrets=(secret,)
+    )
+    configured = ctx.run(ctx.on.config_changed(), state_in)
+    environment = _services(configured)["trino"]["environment"]
+    properties_path = "/usr/lib/trino/etc/catalog/logs.properties"
+    properties = workload_path(configured, ctx, properties_path).read_text()
+    assert "opensearch.auth.password=${ENV:CATALOG_PASS_LOGS}\n" in properties
+    assert environment["CATALOG_PASS_LOGS"] == "test-old-value"  # nosec B105
+
+    changed, settled = _rotate_secret(
+        ctx,
+        configured,
+        secret.id,
+        {"user": "reader", "password": "test-new-value"},  # nosec B105
+    )
+
+    changed_environment = _services(changed)["trino"]["environment"]
+    assert changed_environment["CATALOG_PASS_LOGS"] == "test-new-value"  # nosec B105
+    assert changed_environment["CATALOG_STATE_HASH"] == environment["CATALOG_STATE_HASH"]
+    assert workload_path(changed, ctx, properties_path).read_text() == properties
+    assert _services(settled) == _services(changed)
+
+
+def test_unknown_catalog_key_blocks_with_the_key_name(ctx):
+    """A schema error names the offending key instead of a generic message."""
+    catalog_config = yaml.safe_dump(
+        {
+            "catalogs": {"logs": {"backend": "search", "secretid": "secret:1"}},
+            "backends": {"search": {"connector": "opensearch", "url": "http://opensearch:9200"}},
+        }
+    )
+    state_in, _ = build_coordinator_state(config={"catalog-config": catalog_config})
+
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+
+    assert isinstance(state_out.unit_status, BlockedStatus)
+    assert "secretid" in state_out.unit_status.message
 
 
 def test_per_replica_params_override_backend_params(ctx):
