@@ -8,12 +8,14 @@ import json
 from pathlib import Path
 
 import pytest
-from ops.testing import Relation, StoredState
+from charms.grafana_k8s.v0.grafana_dashboard import LZMABase64
+from ops.testing import Context, Relation, StoredState
 
+from charm import TrinoK8SCharm
 from dashboard import render_dashboard
 from tests.unit.helpers import build_coordinator_state
 
-TEMPLATE = Path(__file__).parents[2] / "src" / "grafana_dashboards" / "trino-monitoring.json.tmpl"
+TEMPLATE = Path(__file__).parents[2] / "src" / "dashboard_templates" / "trino-monitoring.json.tmpl"
 
 
 def _variables(dashboard: dict) -> dict:
@@ -58,18 +60,30 @@ def test_render_missing_variable_raises(tmp_path):
         render_dashboard(template, "m", "u")
 
 
-def test_render_candidate_has_its_own_title_and_uid():
-    """The candidate is a separate dashboard, still defaulting to the model."""
-    final = json.loads(render_dashboard(TEMPLATE, "my-model", "uuid-1", "trino-k8s"))
-    candidate = json.loads(
-        render_dashboard(TEMPLATE, "my-model", "uuid-1", "trino-k8s", candidate=True)
+def test_charm_publishes_single_dashboard_for_its_model(ctx):
+    """The charm sends one dashboard, defaulting to its own model."""
+    relation = Relation("grafana-dashboard", interface="grafana_dashboard")
+    state, _ = build_coordinator_state(extra_relations=[relation])
+    # The real charm root, so the lib's scan of src/grafana_dashboards runs.
+    spec = ctx.charm_spec
+    ctx = Context(
+        TrinoK8SCharm,
+        meta=spec.meta,
+        config=spec.config,
+        actions=spec.actions,
+        charm_root=TEMPLATE.parents[2],
     )
 
-    assert final["title"] == "Trino K8s"
-    assert candidate["title"] == "Trino K8s (Candidate)"
-    assert candidate["uid"] != final["uid"]
-    for dashboard in (final, candidate):
-        assert _variables(dashboard)["juju_model"]["current"]["value"] == ["my-model"]
+    out = ctx.run(ctx.on.config_changed(), state)
+
+    out_relation = out.get_relation(relation.id)
+    templates = json.loads(out_relation.local_app_data["dashboards"])["templates"]
+    assert len(templates) == 1
+    dashboard = json.loads(LZMABase64.decompress(next(iter(templates.values()))["content"]))
+    expected = [out.model.name]
+    assert _variables(dashboard)["juju_model"]["current"]["value"] == expected
+    # Same uid the lib generated when the template was loaded from the old dir.
+    assert dashboard["uid"] == "030c2d0ea5bc1e7e855faafad3b9b8c71822dc6d"
 
 
 def test_charm_drops_stale_dashboard_from_stored_state(ctx):
@@ -93,5 +107,5 @@ def test_charm_drops_stale_dashboard_from_stored_state(ctx):
     out = ctx.run(ctx.on.update_status(), state)
 
     templates = json.loads(out.get_relation(relation.id).local_app_data["dashboards"])["templates"]
-    assert "prog:STALE123" not in templates
     assert len(templates) == 1
+    assert "prog:STALE123" not in templates
