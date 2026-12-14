@@ -1,16 +1,19 @@
-# Grafana dashboard definitions
+# Grafana dashboards
 
-In this directory you can put dashboard template files. Those files are provided
-automatically to Grafana via the `grafana_dashboard` relation.
+The Trino dashboard template is not in this directory. It lives in
+`src/dashboard_templates/trino-monitoring.json.tmpl`. `src/dashboard.py`
+renders it so that the dashboard opens on the charm's own Juju model, and
+`src/charm.py` publishes the result.
 
-## How to build a Grafana dashboard?
+The `grafana_dashboard` library sends every `.json`, `.json.tmpl` and `.tmpl`
+file in this directory to Grafana unchanged, without the model default. Do not
+put the Trino template back here: Grafana would get a second copy that opens
+on all models.
 
-The dashboard template file can be created by manually building a Grafana
-dashboard using the Grafana web UI, then exporting it to a JSON file and
-updating it by changing the "templating" section so that it only includes an
-empty list:
-```
-  "templating": {
-    "list": []
-  },
-```
+The directory stays so that the library does not log a missing-folder warning.
+
+## How to change the dashboard
+
+Edit `src/dashboard_templates/trino-monitoring.json.tmpl`. Keep its
+`juju_model` and `juju_model_uuid` template variables: `render_dashboard()`
+raises an error when either is missing.

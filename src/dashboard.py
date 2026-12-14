@@ -15,11 +15,7 @@ _MODEL_VARIABLES = ("juju_model", "juju_model_uuid")
 
 
 def render_dashboard(
-    template_path: Path,
-    model_name: str,
-    model_uuid: str,
-    charm_name: Optional[str] = None,
-    candidate: bool = False,
+    template_path: Path, model_name: str, model_uuid: str, charm_name: Optional[str] = None
 ) -> str:
     """Render the dashboard so that it opens on the given Juju model.
 
@@ -30,9 +26,6 @@ def render_dashboard(
         charm_name: if given, the dashboard uid is set to the one the
             grafana_dashboard lib generated when the template was loaded from
             src/grafana_dashboards/, so that it stays the same on upgrade.
-        candidate: publish this as a separate dashboard next to the existing
-            one: the title gets a "(Candidate)" suffix and the uid is derived
-            from the candidate name, so Grafana keeps both.
 
     Returns:
         The dashboard JSON, with the model variables defaulting to the model.
@@ -50,11 +43,8 @@ def render_dashboard(
             "text": [defaults[name]],
             "value": [defaults[name]],
         }
-    if candidate:
-        dashboard["title"] = f"{dashboard['title']} (Candidate)"
     if charm_name is not None:
-        uid_path = f"src/grafana_dashboards/{template_path.name}"
-        if candidate:
-            uid_path = f"{uid_path}#candidate"
-        dashboard["uid"] = DashboardPath40UID.generate(charm_name, uid_path)
+        dashboard["uid"] = DashboardPath40UID.generate(
+            charm_name, f"src/grafana_dashboards/{template_path.name}"
+        )
     return json.dumps(dashboard)
